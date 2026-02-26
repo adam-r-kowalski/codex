@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use axum::Router;
 use axum::body::Body;
@@ -39,6 +41,7 @@ use rmcp::transport::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::Mutex;
 use tokio::task;
 
 #[derive(Clone)]
@@ -46,6 +49,13 @@ struct TestToolServer {
     tools: Arc<Vec<Tool>>,
     resources: Arc<Vec<Resource>>,
     resource_templates: Arc<Vec<ResourceTemplate>>,
+}
+
+#[derive(Debug)]
+struct StaleSessionState {
+    trigger_session_post_number: usize,
+    session_post_count: AtomicUsize,
+    stale_session_id: Mutex<Option<String>>,
 }
 
 const MEMO_URI: &str = "memo://codex/example-note";
@@ -293,6 +303,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
         );
 
+    let stale_session_state = match std::env::var("MCP_FORCE_STALE_SESSION_AT_POST_NUMBER") {
+        Ok(raw_value) => {
+            let trigger_session_post_number = raw_value.parse::<usize>().map_err(|error| {
+                format!(
+                    "MCP_FORCE_STALE_SESSION_AT_POST_NUMBER must be a positive integer: {error}"
+                )
+            })?;
+            if trigger_session_post_number == 0 {
+                return Err("MCP_FORCE_STALE_SESSION_AT_POST_NUMBER must be greater than 0".into());
+            }
+            Some(Arc::new(StaleSessionState {
+                trigger_session_post_number,
+                session_post_count: AtomicUsize::new(0),
+                stale_session_id: Mutex::new(None),
+            }))
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
+
+    let router = if let Some(stale_session_state) = stale_session_state {
+        router.layer(middleware::from_fn_with_state(
+            stale_session_state,
+            force_stale_session_after_nth_post,
+        ))
+    } else {
+        router
+    };
+
     let router = if let Ok(token) = std::env::var("MCP_EXPECT_BEARER") {
         let expected = Arc::new(format!("Bearer {token}"));
         router.layer(middleware::from_fn_with_state(expected, require_bearer))
@@ -322,4 +361,40 @@ async fn require_bearer(
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
+}
+
+async fn force_stale_session_after_nth_post(
+    State(state): State<Arc<StaleSessionState>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if request.uri().path() == "/mcp"
+        && request.method() == axum::http::Method::POST
+        && let Some(session_id) = request
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    {
+        let mut stale_session_id = state.stale_session_id.lock().await;
+        if stale_session_id.as_deref() == Some(session_id.as_str()) {
+            return unauthorized_session_not_found_response();
+        }
+
+        let session_post_number = state.session_post_count.fetch_add(1, Ordering::SeqCst) + 1;
+        if session_post_number == state.trigger_session_post_number {
+            *stale_session_id = Some(session_id);
+            return unauthorized_session_not_found_response();
+        }
+    }
+
+    next.run(request).await
+}
+
+fn unauthorized_session_not_found_response() -> Response {
+    #[expect(clippy::expect_used)]
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .body(Body::from("Unauthorized: Session not found"))
+        .expect("valid unauthorized response")
 }

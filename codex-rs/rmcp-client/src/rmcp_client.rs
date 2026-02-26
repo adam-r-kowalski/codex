@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -35,6 +36,7 @@ use rmcp::model::ServerResult;
 use rmcp::model::Tool;
 use rmcp::service::RoleClient;
 use rmcp::service::RunningService;
+use rmcp::service::ServiceError;
 use rmcp::service::{self};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::auth::AuthClient;
@@ -42,6 +44,7 @@ use rmcp::transport::auth::AuthError;
 use rmcp::transport::auth::OAuthState;
 use rmcp::transport::child_process::TokioChildProcess;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::streamable_http_client::StreamableHttpError;
 use serde_json::Value;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::BufReader;
@@ -85,6 +88,32 @@ enum ClientState {
         service: Arc<RunningService<RoleClient, LoggingClientHandler>>,
         oauth: Option<OAuthPersistor>,
     },
+}
+
+#[derive(Clone)]
+enum ClientSetup {
+    Stdio {
+        program: OsString,
+        args: Vec<OsString>,
+        env: Option<HashMap<String, String>>,
+        env_vars: Vec<String>,
+        cwd: Option<PathBuf>,
+    },
+    StreamableHttp {
+        server_name: String,
+        url: String,
+        bearer_token: Option<String>,
+        http_headers: Option<HashMap<String, String>>,
+        env_http_headers: Option<HashMap<String, String>>,
+        store_mode: OAuthCredentialsStoreMode,
+    },
+}
+
+#[derive(Clone)]
+struct InitializationContext {
+    params: InitializeRequestParams,
+    timeout: Option<Duration>,
+    send_elicitation: SharedSendElicitation,
 }
 
 #[cfg(unix)]
@@ -154,6 +183,10 @@ pub type SendElicitation = Box<
     dyn Fn(RequestId, Elicitation) -> BoxFuture<'static, Result<ElicitationResponse>> + Send + Sync,
 >;
 
+pub(crate) type SharedSendElicitation = Arc<
+    dyn Fn(RequestId, Elicitation) -> BoxFuture<'static, Result<ElicitationResponse>> + Send + Sync,
+>;
+
 pub struct ToolWithConnectorId {
     pub tool: Tool,
     pub connector_id: Option<String>,
@@ -169,6 +202,9 @@ pub struct ListToolsWithConnectorIdResult {
 /// https://github.com/modelcontextprotocol/rust-sdk
 pub struct RmcpClient {
     state: Mutex<ClientState>,
+    setup: ClientSetup,
+    initialization_context: Mutex<Option<InitializationContext>>,
+    stale_session_recovery_lock: Mutex<()>,
 }
 
 impl RmcpClient {
@@ -179,12 +215,106 @@ impl RmcpClient {
         env_vars: &[String],
         cwd: Option<PathBuf>,
     ) -> io::Result<Self> {
+        let setup = ClientSetup::Stdio {
+            program,
+            args,
+            env,
+            env_vars: env_vars.to_vec(),
+            cwd,
+        };
+        let transport = Self::create_pending_transport_for_setup(&setup)
+            .await
+            .map_err(io::Error::other)?;
+
+        Ok(Self {
+            state: Mutex::new(ClientState::Connecting {
+                transport: Some(transport),
+            }),
+            setup,
+            initialization_context: Mutex::new(None),
+            stale_session_recovery_lock: Mutex::new(()),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_streamable_http_client(
+        server_name: &str,
+        url: &str,
+        bearer_token: Option<String>,
+        http_headers: Option<HashMap<String, String>>,
+        env_http_headers: Option<HashMap<String, String>>,
+        store_mode: OAuthCredentialsStoreMode,
+    ) -> Result<Self> {
+        let setup = ClientSetup::StreamableHttp {
+            server_name: server_name.to_string(),
+            url: url.to_string(),
+            bearer_token,
+            http_headers,
+            env_http_headers,
+            store_mode,
+        };
+        let transport = Self::create_pending_transport_for_setup(&setup).await?;
+        Ok(Self {
+            state: Mutex::new(ClientState::Connecting {
+                transport: Some(transport),
+            }),
+            setup,
+            initialization_context: Mutex::new(None),
+            stale_session_recovery_lock: Mutex::new(()),
+        })
+    }
+
+    async fn create_pending_transport_for_setup(setup: &ClientSetup) -> Result<PendingTransport> {
+        match setup {
+            ClientSetup::Stdio {
+                program,
+                args,
+                env,
+                env_vars,
+                cwd,
+            } => Self::create_pending_stdio_transport(
+                program.clone(),
+                args.clone(),
+                env.clone(),
+                env_vars.clone(),
+                cwd.clone(),
+            )
+            .await
+            .map_err(anyhow::Error::from),
+            ClientSetup::StreamableHttp {
+                server_name,
+                url,
+                bearer_token,
+                http_headers,
+                env_http_headers,
+                store_mode,
+            } => {
+                Self::create_pending_streamable_http_transport(
+                    server_name,
+                    url,
+                    bearer_token.clone(),
+                    http_headers.clone(),
+                    env_http_headers.clone(),
+                    *store_mode,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn create_pending_stdio_transport(
+        program: OsString,
+        args: Vec<OsString>,
+        env: Option<HashMap<String, String>>,
+        env_vars: Vec<String>,
+        cwd: Option<PathBuf>,
+    ) -> io::Result<PendingTransport> {
         let program_name = program.to_string_lossy().into_owned();
 
-        // Build environment for program resolution and subprocess
-        let envs = create_env_for_mcp_server(env, env_vars);
+        // Build environment for program resolution and subprocess.
+        let envs = create_env_for_mcp_server(env, &env_vars);
 
-        // Resolve program to executable path (platform-specific)
+        // Resolve program to executable path (platform-specific).
         let resolved_program = program_resolver::resolve(program, &envs)?;
 
         let mut command = Command::new(resolved_program);
@@ -224,25 +354,21 @@ impl RmcpClient {
             });
         }
 
-        Ok(Self {
-            state: Mutex::new(ClientState::Connecting {
-                transport: Some(PendingTransport::ChildProcess {
-                    transport,
-                    process_group_guard,
-                }),
-            }),
+        Ok(PendingTransport::ChildProcess {
+            transport,
+            process_group_guard,
         })
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn new_streamable_http_client(
+    async fn create_pending_streamable_http_transport(
         server_name: &str,
         url: &str,
         bearer_token: Option<String>,
         http_headers: Option<HashMap<String, String>>,
         env_http_headers: Option<HashMap<String, String>>,
         store_mode: OAuthCredentialsStoreMode,
-    ) -> Result<Self> {
+    ) -> Result<PendingTransport> {
         let default_headers = build_default_headers(http_headers, env_http_headers)?;
 
         let initial_oauth_tokens =
@@ -300,7 +426,7 @@ impl RmcpClient {
             }
         } else {
             let mut http_config = StreamableHttpClientTransportConfig::with_uri(url.to_string());
-            if let Some(bearer_token) = bearer_token.clone() {
+            if let Some(bearer_token) = bearer_token {
                 http_config = http_config.auth_header(bearer_token);
             }
 
@@ -310,11 +436,8 @@ impl RmcpClient {
             let transport = StreamableHttpClientTransport::with_client(http_client, http_config);
             PendingTransport::StreamableHttp { transport }
         };
-        Ok(Self {
-            state: Mutex::new(ClientState::Connecting {
-                transport: Some(transport),
-            }),
-        })
+
+        Ok(transport)
     }
 
     /// Perform the initialization handshake with the MCP server.
@@ -325,8 +448,18 @@ impl RmcpClient {
         timeout: Option<Duration>,
         send_elicitation: SendElicitation,
     ) -> Result<InitializeResult> {
-        let client_handler = LoggingClientHandler::new(params.clone(), send_elicitation);
+        let shared_send_elicitation: SharedSendElicitation = Arc::from(send_elicitation);
+        self.initialize_with_context(params, timeout, shared_send_elicitation)
+            .await
+    }
 
+    async fn initialize_with_context(
+        &self,
+        params: InitializeRequestParams,
+        timeout: Option<Duration>,
+        send_elicitation: SharedSendElicitation,
+    ) -> Result<InitializeResult> {
+        let client_handler = LoggingClientHandler::new(params.clone(), send_elicitation.clone());
         let (transport, oauth_persistor, process_group_guard) = {
             let mut guard = self.state.lock().await;
             match &mut *guard {
@@ -389,6 +522,15 @@ impl RmcpClient {
             warn!("failed to persist OAuth tokens after initialize: {error}");
         }
 
+        {
+            let mut guard = self.initialization_context.lock().await;
+            *guard = Some(InitializationContext {
+                params,
+                timeout,
+                send_elicitation,
+            });
+        }
+
         Ok(initialize_result)
     }
 
@@ -398,9 +540,13 @@ impl RmcpClient {
         timeout: Option<Duration>,
     ) -> Result<ListToolsResult> {
         self.refresh_oauth_if_needed().await;
-        let service = self.service().await?;
-        let fut = service.list_tools(params);
-        let result = run_with_timeout(fut, timeout, "tools/list").await?;
+        let params_for_request = params.clone();
+        let result = self
+            .run_request_with_stale_session_recovery(timeout, "tools/list", move |service| {
+                let params = params_for_request.clone();
+                async move { service.list_tools(params).await }
+            })
+            .await?;
         self.persist_oauth_tokens().await;
         Ok(result)
     }
@@ -411,10 +557,13 @@ impl RmcpClient {
         timeout: Option<Duration>,
     ) -> Result<ListToolsWithConnectorIdResult> {
         self.refresh_oauth_if_needed().await;
-        let service = self.service().await?;
-
-        let fut = service.list_tools(params);
-        let result = run_with_timeout(fut, timeout, "tools/list").await?;
+        let params_for_request = params.clone();
+        let result = self
+            .run_request_with_stale_session_recovery(timeout, "tools/list", move |service| {
+                let params = params_for_request.clone();
+                async move { service.list_tools(params).await }
+            })
+            .await?;
         let tools = result
             .tools
             .into_iter()
@@ -451,10 +600,13 @@ impl RmcpClient {
         timeout: Option<Duration>,
     ) -> Result<ListResourcesResult> {
         self.refresh_oauth_if_needed().await;
-        let service = self.service().await?;
-
-        let fut = service.list_resources(params);
-        let result = run_with_timeout(fut, timeout, "resources/list").await?;
+        let params_for_request = params.clone();
+        let result = self
+            .run_request_with_stale_session_recovery(timeout, "resources/list", move |service| {
+                let params = params_for_request.clone();
+                async move { service.list_resources(params).await }
+            })
+            .await?;
         self.persist_oauth_tokens().await;
         Ok(result)
     }
@@ -465,10 +617,17 @@ impl RmcpClient {
         timeout: Option<Duration>,
     ) -> Result<ListResourceTemplatesResult> {
         self.refresh_oauth_if_needed().await;
-        let service = self.service().await?;
-
-        let fut = service.list_resource_templates(params);
-        let result = run_with_timeout(fut, timeout, "resources/templates/list").await?;
+        let params_for_request = params.clone();
+        let result = self
+            .run_request_with_stale_session_recovery(
+                timeout,
+                "resources/templates/list",
+                move |service| {
+                    let params = params_for_request.clone();
+                    async move { service.list_resource_templates(params).await }
+                },
+            )
+            .await?;
         self.persist_oauth_tokens().await;
         Ok(result)
     }
@@ -479,9 +638,13 @@ impl RmcpClient {
         timeout: Option<Duration>,
     ) -> Result<ReadResourceResult> {
         self.refresh_oauth_if_needed().await;
-        let service = self.service().await?;
-        let fut = service.read_resource(params);
-        let result = run_with_timeout(fut, timeout, "resources/read").await?;
+        let params_for_request = params.clone();
+        let result = self
+            .run_request_with_stale_session_recovery(timeout, "resources/read", move |service| {
+                let params = params_for_request.clone();
+                async move { service.read_resource(params).await }
+            })
+            .await?;
         self.persist_oauth_tokens().await;
         Ok(result)
     }
@@ -493,7 +656,6 @@ impl RmcpClient {
         timeout: Option<Duration>,
     ) -> Result<CallToolResult> {
         self.refresh_oauth_if_needed().await;
-        let service = self.service().await?;
         let arguments = match arguments {
             Some(Value::Object(map)) => Some(map),
             Some(other) => {
@@ -509,8 +671,13 @@ impl RmcpClient {
             arguments,
             task: None,
         };
-        let fut = service.call_tool(rmcp_params);
-        let result = run_with_timeout(fut, timeout, "tools/call").await?;
+        let params_for_request = rmcp_params.clone();
+        let result = self
+            .run_request_with_stale_session_recovery(timeout, "tools/call", move |service| {
+                let params = params_for_request.clone();
+                async move { service.call_tool(params).await }
+            })
+            .await?;
         self.persist_oauth_tokens().await;
         Ok(result)
     }
@@ -543,6 +710,86 @@ impl RmcpClient {
             )))
             .await?;
         Ok(response)
+    }
+
+    async fn run_request_with_stale_session_recovery<T, F, Fut>(
+        &self,
+        timeout: Option<Duration>,
+        label: &str,
+        mut request_builder: F,
+    ) -> Result<T>
+    where
+        F: FnMut(Arc<RunningService<RoleClient, LoggingClientHandler>>) -> Fut,
+        Fut: Future<Output = std::result::Result<T, ServiceError>>,
+    {
+        let service = self.service().await?;
+        match run_with_timeout(request_builder(service), timeout, label).await {
+            Ok(result) => Ok(result),
+            Err(error) if self.is_stale_streamable_http_session_error(&error) => {
+                warn!(
+                    "detected stale streamable HTTP session while processing `{label}`; reconnecting and retrying once"
+                );
+                self.reinitialize_after_stale_session().await?;
+                let service = self.service().await?;
+                run_with_timeout(request_builder(service), timeout, label).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn is_stale_streamable_http_session_error(&self, error: &anyhow::Error) -> bool {
+        if !matches!(&self.setup, ClientSetup::StreamableHttp { .. }) {
+            return false;
+        }
+
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<ServiceError>()
+                .is_some_and(Self::is_stale_streamable_http_service_error)
+        })
+    }
+
+    fn is_stale_streamable_http_service_error(error: &ServiceError) -> bool {
+        let ServiceError::TransportSend(transport_error) = error else {
+            return false;
+        };
+
+        transport_error
+            .error
+            .downcast_ref::<StreamableHttpError<reqwest::Error>>()
+            .is_some_and(|streamable_error| {
+                matches!(
+                    streamable_error,
+                    StreamableHttpError::UnexpectedContentType(None)
+                )
+            })
+    }
+
+    async fn reinitialize_after_stale_session(&self) -> Result<()> {
+        let _recovery_guard = self.stale_session_recovery_lock.lock().await;
+
+        let initialization_context = self
+            .initialization_context
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("cannot recover stale session before initialize"))?;
+
+        let transport = Self::create_pending_transport_for_setup(&self.setup).await?;
+        {
+            let mut guard = self.state.lock().await;
+            *guard = ClientState::Connecting {
+                transport: Some(transport),
+            };
+        }
+
+        self.initialize_with_context(
+            initialization_context.params,
+            initialization_context.timeout,
+            initialization_context.send_elicitation,
+        )
+        .await?;
+        Ok(())
     }
 
     async fn service(&self) -> Result<Arc<RunningService<RoleClient, LoggingClientHandler>>> {

@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use rmcp::ClientHandler;
 use rmcp::RoleClient;
 use rmcp::model::CancelledNotificationParam;
@@ -17,19 +15,19 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 
-use crate::rmcp_client::SendElicitation;
+use crate::rmcp_client::SharedSendElicitation;
 
 #[derive(Clone)]
 pub(crate) struct LoggingClientHandler {
     client_info: ClientInfo,
-    send_elicitation: Arc<SendElicitation>,
+    send_elicitation: SharedSendElicitation,
 }
 
 impl LoggingClientHandler {
-    pub(crate) fn new(client_info: ClientInfo, send_elicitation: SendElicitation) -> Self {
+    pub(crate) fn new(client_info: ClientInfo, send_elicitation: SharedSendElicitation) -> Self {
         Self {
             client_info,
-            send_elicitation: Arc::new(send_elicitation),
+            send_elicitation,
         }
     }
 }
